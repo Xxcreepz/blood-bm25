@@ -1,0 +1,2 @@
+/// Prints the passages of some text files that best answer a query.
+Package { name: "bm25.tool", entry: "bm25.tool.main", deps: [Dep { name: "bm25" }] }

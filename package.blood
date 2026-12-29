@@ -1,0 +1,5 @@
+/// Finds the passages of a set of texts that best answer a query: BM25 over short passages, no index file, no model, no dependencies.
+Package {
+    name: "bm25"
+    version: "0.1.0"
+}

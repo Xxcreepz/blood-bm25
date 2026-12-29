@@ -1,0 +1,19 @@
+namespace bm25.tool
+
+/// Usage: find QUERY FILE...
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let a = std.os.args()
+        if a.len() < 2 {
+            std.sys.Stdio.eprintln("usage: find QUERY FILE...")
+            return 2
+        }
+        let s = bm25.Search.new(a[0])
+        for i in 1..a.len() { s.add(i, a[i], std.sys.Fs.read_text(a[i]) ?? continue) }
+        for h in s.best(5, 2) {
+            let t = std.sys.Fs.read_text(a[h.doc]) ?? continue
+            let _ = std.sys.Stdio.write_out("${a[h.doc]}:${h.start}-${h.end}\n${t[h.start..h.end].trim()}\n\n") ?? ()
+        }
+    }
+    0
+}

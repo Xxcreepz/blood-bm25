@@ -1,0 +1,179 @@
+/// Full-text passage search. Feed the texts one at a time; none of them is kept, so memory grows
+/// with the number of matching passages and not with the size of the collection.
+namespace bm25
+
+/// A passage: bytes `start..end` of the text added as `doc`.
+@derive(Copy, Eq) pub struct Hit { doc: u64, start: u64, end: u64, score: f64 }
+
+/// Passages aim for this many bytes and end at a blank line, a line or a sentence when there is one near.
+pub const PASSAGE: u64 = 1200
+
+priv const K1: f64 = 1.2
+priv const B: f64 = 0.75
+/// A word of the query in the title counts as this many in the passage.
+priv const TITLE: u32 = 2
+
+@derive(Copy) priv struct Part { doc: u64, start: u64, end: u64, words: u32, first: u64 }
+
+pub struct Search { terms: Vec<str>, parts: Vec<Part>, counts: Vec<u32>, seen: u64, words: u64, with: Vec<u64> }
+
+/// Lower case, without the accents of Latin letters. «ñ» becomes «n».
+pub fn fold(s: str) -> str {
+    let out = ""
+    for c in s.chars() { push_folded(mut out, c) }
+    out
+}
+
+priv fn push_folded(mut out: str, c0: u32) {
+    if c0 < 128 {
+        std.text.push_char(mut out, std.text.Char(if c0 >= 65 && c0 <= 90 { c0 + 32 } else { c0 }))
+        return
+    }
+    // combining accents, as macOS writes them in file names
+    if c0 >= 0x300 && c0 <= 0x36F { return }
+    let c = if c0 >= 0xC0 && c0 <= 0xDE && c0 != 0xD7 { c0 + 32 } else { c0 }
+    let l = if c >= 0xE0 && c <= 0xE5 { "a" } else if c == 0xE7 { "c" } else if c >= 0xE8 && c <= 0xEB { "e" } else if c >= 0xEC && c <= 0xEF { "i" } else if c == 0xF1 { "n" } else if c >= 0xF2 && c <= 0xF6 { "o" } else if c >= 0xF9 && c <= 0xFC { "u" } else if c == 0xFD || c == 0xFF { "y" } else if c == 0xDF { "ss" } else if c == 0xE6 { "ae" } else { "" }
+    if l.is_empty() { std.text.push_char(mut out, std.text.Char(c)) } else { out.push(l) }
+}
+
+/// What is left of a folded word without its plural or gender ending, so that «contratos» finds «contrato». Works for Spanish, Portuguese and English.
+pub fn stem(w: str) -> str {
+    let n = w.len()
+    if n < 4 || !std.text.is_ascii(w) || digits(w) { return w.clone() }
+    let s = if n > 5 && w.ends_with("es") { w[0..n - 2].clone() } else if w.ends_with("s") && !w.ends_with("ss") { w[0..n - 1].clone() } else { w.clone() }
+    if s.len() > 4 && (s.ends_with("a") || s.ends_with("o") || s.ends_with("e")) { s[0..s.len() - 1].clone() } else { s }
+}
+
+priv fn digits(w: str) -> bool {
+    for b in std.bytes.of_str(w) { if b >= 48 && b <= 57 { return true } }
+    false
+}
+
+/// Words that say nothing about what is being looked for.
+priv const EMPTY: str = " de la que el en y a los del se las por un para con no una su al lo como mas pero sus le ya o este si porque esta entre cuando muy sin sobre tambien me hasta hay donde quien desde todo nos cual cuales fue es son ser era mi mis tu tus cuanto cuanta cuantos dice dime esto eso ese esa the of and to in is it that for on was with as at by be this are from or an have not what when where which who how do does my your e da do em um uma os na no "
+
+/// The folded words of a text, one at a time.
+priv fn words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let w = ""
+    for c in s.chars() {
+        if std.text.is_alphanumeric(c) || (c >= 0x300 && c <= 0x36F) { push_folded(mut w, c) } else if !w.is_empty() { out.push(std.mem.take(mut w)) }
+    }
+    if !w.is_empty() { out.push(w) }
+    out
+}
+
+/// The words of a query that are worth looking for, already folded and stemmed.
+pub fn terms(query: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in words(query) {
+        if (w.len() < 2 && !digits(w)) || EMPTY.contains(" $w ") { continue }
+        let t = stem(w)
+        if !out.contains(t) && out.len() < 24 { out.push(t) }
+    }
+    out
+}
+
+pub fn Search.new(query: str) -> Search {
+    let t = terms(query)
+    let n = t.len()
+    Search { terms: t, parts: [], counts: [], seen: 0, words: 0, with: Vec.filled<u64>(n, 0) }
+}
+
+/// Where the passage that starts at `a` ends.
+priv fn cut(b: [u8], a: u64) -> u64 {
+    let n = b.len()
+    if n - a <= PASSAGE + PASSAGE / 3 { return n }
+    let top = a + PASSAGE
+    let low = a + PASSAGE / 2
+    let line: u64 = 0
+    let dot: u64 = 0
+    let gap: u64 = 0
+    let i = top
+    while i > low {
+        i -= 1
+        if b[i] == 10 {
+            if i > 0 && b[i - 1] == 10 { return i + 1 }
+            if line == 0 { line = i + 1 }
+        } else if b[i] == 32 {
+            if gap == 0 { gap = i + 1 }
+            if dot == 0 && (b[i - 1] == 46 || b[i - 1] == 63 || b[i - 1] == 33) { dot = i + 1 }
+        }
+    }
+    if line != 0 { return line }
+    if dot != 0 { return dot }
+    if gap != 0 { return gap }
+    // no spaces at all: at least do not split a character
+    let e = top
+    while e < n && b[e] & 0xC0 == 0x80 { e += 1 }
+    e
+}
+
+/// Looks through a text. `doc` is whatever number identifies it; `title` helps to find it but is not part of any passage.
+pub fn Search.add(mut s: Search, doc: u64, title: str, text: str) {
+    let k = s.terms.len()
+    if k == 0 { return }
+    let head: Vec<u32> = Vec.filled<u32>(k, 0)
+    for w in words(title) {
+        let t = stem(w)
+        for j in 0..k { if s.terms[j] == t { head[j] = TITLE } }
+    }
+    let b = std.bytes.of_str(text)
+    let a: u64 = 0
+    while a < b.len() {
+        let e = cut(b, a)
+        let ws = words(text[a..e])
+        let found: Vec<u32> = head.clone()
+        let hit = false
+        for w in ws {
+            for j in 0..k {
+                // cheap check first: most words of a text are not in the query
+                let q = s.terms[j]
+                if w.len() >= q.len() && w.byte(0) == q.byte(0) && stem(w) == q {
+                    found[j] = found[j] + 1
+                    hit = true
+                }
+            }
+        }
+        s.seen += 1
+        s.words += ws.len()
+        if hit {
+            s.parts.push(Part { doc, start: a, end: e, words: ws.len().to_u32(), first: s.counts.len() })
+            for j in 0..k {
+                s.counts.push(found[j])
+                if found[j] > 0 { s.with[j] = s.with[j] + 1 }
+            }
+        }
+        a = e
+    }
+}
+
+/// The `n` best passages, best first, with at most `each` of the same text.
+pub fn Search.best(s: Search, n: u64, each: u64) -> Vec<Hit> {
+    let all: Vec<Hit> = []
+    let mean = s.words.to_f64() / std.num.max<u64>(s.seen, 1).to_f64()
+    let k = s.terms.len()
+    for p in s.parts {
+        let score: f64 = 0.0
+        let kinds: u64 = 0
+        for j in 0..k {
+            let f = s.counts[p.first + j].to_f64()
+            if f == 0.0 { continue }
+            kinds += 1
+            let d = s.with[j].to_f64()
+            let idf = std.f64.ln(1.0 + (s.seen.to_f64() - d + 0.5) / (d + 0.5))
+            score += idf * f * (K1 + 1.0) / (f + K1 * (1.0 - B + B * p.words.to_f64() / std.num.max<f64>(mean, 1.0)))
+        }
+        // a passage with several of the words beats one that repeats a single one
+        all.push(Hit { doc: p.doc, start: p.start, end: p.end, score: score * (0.5 + 0.5 * kinds.to_f64() / k.to_f64()) })
+    }
+    all.sort_by { a, b => std.Ord.cmp((b.score * 1.0e6).to_i64(), (a.score * 1.0e6).to_i64()) }
+    let out: Vec<Hit> = []
+    for h in all {
+        if out.len() >= n { break }
+        let same: u64 = 0
+        for o in out { if o.doc == h.doc { same += 1 } }
+        if same < each { out.push(h) }
+    }
+    out
+}

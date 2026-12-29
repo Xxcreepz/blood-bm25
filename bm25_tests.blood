@@ -1,0 +1,49 @@
+namespace bm25
+
+test "folds accents and trims plurals" {
+    assert fold("ÁRBOL Ñandú Façade") == "arbol nandu facade"
+    assert stem("contratos") == stem("contrato") && stem("facturas") == stem("factura") && stem("invoices") == stem("invoice")
+    assert stem("pared") == "pared" && stem("a12s") == "a12s" && stem("gas") == "gas"
+    assert terms("¿Cuándo vence mi contrato de arriendo?") == ["venc", "contrat", "arriend"]
+    assert terms("de la que").is_empty()
+}
+
+test "the passage that answers comes first, whatever its form" {
+    let s = Search.new("¿cuándo vence el contrato de arriendo?")
+    s.add(1, "receta.txt", "Mezcle la harina con el agua. El contrato social es de Rousseau.")
+    s.add(2, "Contrato apartamento.pdf", "Los contratos de arriendo se renuevan.\n\nEl presente contrato de arriendo vence el 30 de junio de 2027.")
+    s.add(3, "vacio.txt", "")
+    let h = s.best(5, 2)
+    assert h.len() == 2 && h[0].doc == 2 && h[1].doc == 1 && h[0].score > h[1].score * 2.0
+}
+
+test "long texts are cut between paragraphs and every byte belongs to one passage" {
+    let t = ""
+    for i in 0..60u64 { t.push("Párrafo número $i con algo de relleno para que ocupe. ${if i == 41 { "Aquí está la aguja." } else { "" }}\n\n") }
+    let s = Search.new("aguja")
+    s.add(7, "pajar", t)
+    let h = s.best(3, 3)
+    assert h.len() == 1 && t[h[0].start..h[0].end].contains("aguja") && h[0].end - h[0].start <= PASSAGE * 2
+    // without spaces or lines, characters still stay whole
+    let u = "ñ".repeat(5000)
+    let v = Search.new("ñ ñu")
+    v.add(1, "", u)
+    assert v.seen == 8
+    let b = std.bytes.of_str(u)
+    let a: u64 = 0
+    while a < b.len() {
+        a = cut(b, a)
+        assert a == b.len() || b[a] & 0xC0 != 0x80
+    }
+}
+
+test "no more than the asked passages of the same text" {
+    let t = ""
+    for _ in 0..200u64 { t.push("La clave está aquí y en ningún otro sitio de este documento tan largo.\n\n") }
+    let s = Search.new("clave")
+    s.add(1, "a", t)
+    s.add(2, "b", "la clave")
+    let h = s.best(6, 2)
+    assert h.len() == 3
+    assert Search.new("").best(3, 1).is_empty()
+}
