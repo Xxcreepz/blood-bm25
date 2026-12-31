@@ -1,5 +1,7 @@
 # bm25
 
+[![BloodPkg](https://bloodpkg.org/badge/xxcreepz/blood-bm25.svg)](https://bloodpkg.org/pkg/xxcreepz/blood-bm25/)
+
 Finds the passages of a set of texts that best answer a query, for [Blood](https://github.com/anomalyco/blood). Pure Blood: no C, no FFI, no `needs`, no model and no index file.
 
 ```blood
